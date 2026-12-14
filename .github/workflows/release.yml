@@ -2,8 +2,8 @@ name: release
 
 # Tag `luma-b<n>` (or run manually) to build sd-server + sd-cli
 # with the patch stack applied and publish the LumaBrowser-consumable
-# release assets: a Windows x64 CUDA 12 pair, a Windows on Arm CUDA 13 pair
-# and a Linux arm64 CUDA 13 pair.
+# release assets: a Windows x64 CUDA 12 pair, a Windows on Arm CUDA 13 pair,
+# a Linux x64 CUDA 12 pair and a Linux arm64 CUDA 13 pair.
 # The x64 CUDA kernel compile across nine archs is slow on hosted runners
 # (~2h) — this is a per-release build, not per-push CI. A manual run can
 # build one target only and uploads the zips as workflow artifacts.
@@ -13,7 +13,7 @@ on:
       targets:
         description: 'Which builds to run'
         type: choice
-        options: [all, x64, arm64, linux-arm64]
+        options: [all, x64, arm64, linux-x64, linux-arm64]
         default: all
   push:
     tags:
@@ -181,6 +181,48 @@ jobs:
           name: dist-arm64
           path: dist/*.zip
 
+  linux-cuda-x64:
+    # Linux x64 with an NVIDIA GPU, built inside NVIDIA's CUDA devel image.
+    # CUDA 12.8 as on Windows x64: the first toolkit that knows Blackwell, and
+    # it still runs on the R570 drivers and pre-RTX cards CUDA 13 dropped.
+    # Ubuntu 24.04 sets the glibc floor (2.39), as it does for upstream's own
+    # Linux builds.
+    if: inputs.targets == '' || inputs.targets == 'all' || inputs.targets == 'linux-x64'
+    runs-on: ubuntu-24.04
+    # Docker Hub (NVIDIA's official image), pinned to the linux/amd64 manifest
+    # digest of the 12.8.1-devel-ubuntu24.04 tag: a tag alone is mutable.
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:4b9ed5fa8361736996499f64ecebf25d4ec37ff56e4d11323ccde10aa36e0c43
+    steps:
+      # The image has no git, and checkout wants a real one. Everything here
+      # comes from Ubuntu's signed archive.
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates build-essential cmake ninja-build
+
+      - name: Checkout patch repo
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Apply patch stack to pinned upstream
+        shell: bash
+        run: |
+          git config --global user.email "ci@lumabyte.com"
+          git config --global user.name "luma-sdcpp CI"
+          bash scripts/checkout.sh
+
+      - name: Build and package
+        shell: bash
+        run: |
+          tag="${{ github.ref_name }}"
+          if [ "${{ github.ref_type }}" != 'tag' ]; then tag="manual-${GITHUB_SHA:0:7}"; fi
+          bash scripts/build-linux-cuda.sh -t "$tag" -j "$(nproc)"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-linux-x64
+          path: dist/*.tar.gz
+
   linux-cuda-arm64:
     # Linux on Arm with an NVIDIA GPU (DGX Spark, Jetson, Arm servers), built
     # natively on an Arm runner inside NVIDIA's CUDA devel image: the same
@@ -215,7 +257,7 @@ jobs:
         run: |
           tag="${{ github.ref_name }}"
           if [ "${{ github.ref_type }}" != 'tag' ]; then tag="manual-${GITHUB_SHA:0:7}"; fi
-          bash scripts/build-linux-cuda-arm64.sh -t "$tag" -j "$(nproc)"
+          bash scripts/build-linux-cuda.sh -t "$tag" -j "$(nproc)"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -226,7 +268,7 @@ jobs:
   publish:
     # One release from every build, so the jobs never race to create it.
     if: github.ref_type == 'tag'
-    needs: [windows-cuda, windows-cuda-arm64, linux-cuda-arm64]
+    needs: [windows-cuda, windows-cuda-arm64, linux-cuda-x64, linux-cuda-arm64]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout patch repo
@@ -245,4 +287,4 @@ jobs:
         run: |
           gh release create "${{ github.ref_name }}" dist/*.zip dist/*.tar.gz \
             --title "${{ github.ref_name }}" \
-            --notes "Patched stable-diffusion.cpp build (upstream $(head -n 1 UPSTREAM_REF)). Windows x64 (CUDA 12), Windows on Arm (CUDA 13, RTX Spark) and Linux arm64 (CUDA 13). See README for the patch stack."
+            --notes "Patched stable-diffusion.cpp build (upstream $(head -n 1 UPSTREAM_REF)). Windows x64 (CUDA 12), Windows on Arm (CUDA 13, RTX Spark), Linux x64 (CUDA 12) and Linux arm64 (CUDA 13). See README for the patch stack."
